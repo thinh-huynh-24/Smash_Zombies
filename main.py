@@ -1,3 +1,4 @@
+import asyncio
 import pygame
 import sys
 import random
@@ -6,15 +7,21 @@ import time
 from enum import Enum
 from spritesheets.spritesheet import Spritesheet
 
+pygame.mixer.pre_init(frequency=44100, size=-16, channels=2, buffer=2048)
+pygame.init()
+
 SCREEN_WIDTH = 800
 SCREEN_HEIGHT = 800
 FPS = 60
 GAME_NAME = "Smash Zombies"
-GAME_TIME = 21 #seconds
+MAX_LIVES = 5
+RED = (255, 80, 80)
+GREEN = (80, 255, 120)
+CYAN = (80, 220, 255)
+ORANGE = (255, 165, 60)
 
 ZOMBIE_WIDTH = 94
 ZOMBIE_HEIGHT = 94
-ZOMBIE_LIFE_TIME = random.randint(2,5) #seconds
 
 WHITE = (255, 255, 255)
 BLACK = (0, 0, 0)
@@ -40,30 +47,49 @@ image = Image()
 
 class Sound:    
     def __init__(self):
-        pygame.mixer.init()
-        self.background = pygame.mixer.Sound('sounds/maintrack.wav') # Main game sound
-        self.click = pygame.mixer.Sound('sounds/typing.wav') # Click sound
-        self.dead = pygame.mixer.Sound('sounds/dead.mp3') # Smash sound
-        self.sword = pygame.mixer.Sound('sounds/sword.mp3') # Sword sound
-        self.zombie = pygame.mixer.Sound('sounds/zombie.mp3') # Zombie sound
+        self.enabled = True
+        try:
+            if not pygame.mixer.get_init():
+                pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=2048)
+            self.background = self._load('sounds/maintrack.wav') # Main game sound
+            if self.background:
+                self.background.set_volume(0.6)
+            self.click = self._load('sounds/typing.wav') # Click sound
+            self.dead = self._load('sounds/dead.mp3') # Smash sound
+            self.sword = self._load('sounds/sword.mp3') # Sword sound
+            self.zombie = self._load('sounds/zombie.mp3') # Zombie sound
+        except Exception:
+            self.enabled = False
+            self.background = self.click = self.dead = self.sword = self.zombie = None
         # More sound here
+
+    def _load(self, path):
+        try:
+            return pygame.mixer.Sound(path)
+        except Exception:
+            return None
     
     def turnOn(self, type):
-        if (type == 'background'):
+        if not self.enabled:
+            return
+        if (type == 'background') and self.background:
+            self.background.stop()
             self.background.play(-1)
-        if (type == 'click'):
+        if (type == 'click') and self.click:
             self.click.play()
-        if (type == 'dead'):
+        if (type == 'dead') and self.dead:
             self.dead.play()
-        if (type == 'sword'):
+        if (type == 'sword') and self.sword:
             self.sword.play()
-        if (type == 'zombie'):
+        if (type == 'zombie') and self.zombie:
             self.zombie.play()
             
     def turnOff(self, type):
-        if (type == 'background'):
+        if not self.enabled:
+            return
+        if (type == 'background') and self.background:
             self.background.stop()
-        if (type == 'click'):
+        if (type == 'click') and self.click:
             self.click.stop()
         
 sound = Sound()
@@ -138,14 +164,14 @@ class ZombieState(Enum):
 #####################################################################
 
 class Zombie: 
-    def __init__ (self, x, y, screen):
+    def __init__ (self, x, y, screen, life_time=3):
         self.state = ZombieState.SPAWN
         self.x = x
         self.y = y
         self.screen = screen
         self.hit_time = 0
         self.escape_time = 0
-        self.life_time = ZOMBIE_LIFE_TIME
+        self.life_time = life_time
         self.current_spawn_frame = 0
         self.current_idle_frame = 0
         self.current_dead_frame = 0
@@ -206,16 +232,17 @@ class Intro:
             if event.type == pygame.QUIT:
                 pygame.quit()
                 sys.exit()
+            if event.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONDOWN):
+                self.state.setState('menu')  # switch screen
+                sound.turnOff('click')
+                sound.turnOn('background')
+                return
             
         self.current = pygame.time.get_ticks()
         if self.current > self.next and self.index < len(GAME_NAME):
             self.next = self.current + self.interval
             self.index += 1
             sound.turnOn('click');
-            
-        if any(pygame.key.get_pressed()) or any(pygame.mouse.get_pressed()):
-            self.state.setState('menu')  # switch screen
-            sound.turnOn('background')
                 
         self.screen.fill(BLACK)
         rendered_text = self.font.render(GAME_NAME[:self.index], True, WHITE)
@@ -234,9 +261,10 @@ class Intro:
 #####################################################################
 
 class Menu:
-    def __init__(self, screen, state):
+    def __init__(self, screen, state, play_game):
         self.screen = screen
         self.state = state
+        self.play_game = play_game
         self.font = pygame.font.Font('fonts/m5x7.ttf', 50)
         self.quit_hangover = False
         self.play_hangover = False
@@ -274,6 +302,7 @@ class Menu:
             if event.type == pygame.MOUSEBUTTONDOWN:
                 if event.button == 1: #left button clicked
                     if 285 <= mouse[0] <= 515 and 514 <= mouse[1] <= 596:
+                        self.play_game.resetState()
                         self.state.setState('play_game')
                     if 29 <= mouse[0] <= 258 and 473 <= mouse[1] <= 555:
                         pygame.quit()
@@ -302,8 +331,6 @@ class Menu:
         self.screen.blit(self.play_text, (320, 530))
         self.screen.blit(self.quit_text, (64, 490))
         self.screen.blit(self.volume_text, (574, 490))
-        window.blit(self.screen, (0,0))
-        pygame.display.update()
         
 #####################################################################
 
@@ -311,8 +338,18 @@ class PlayGame:
     def __init__ (self, screen, state):
         self.screen = screen
         self.state = state
-        self.period = GAME_TIME
-        self.countdown = self.period
+        self.elapsed_time = 0
+        self.lives = MAX_LIVES
+        self.damage_flash_until = 0
+        self.damage_overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
+        self.damage_overlay.fill((200, 0, 0))
+        self.damage_overlay.set_alpha(90)
+        self.freeze_overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
+        self.freeze_overlay.fill((80, 200, 255))
+        self.freeze_overlay.set_alpha(45)
+        self.ult_overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
+        self.ult_overlay.fill((255, 240, 120))
+        self.ult_overlay.set_alpha(110)
         self.graves = [(195, 64), (516, 116), (143, 328), (625 , 328), (413, 434), (200 , 540), (571, 596)]
         
         self.cursor_img = image.sword
@@ -321,20 +358,37 @@ class PlayGame:
         self.pause_icon_rect = self.pause_icon.get_rect(topleft=(750, 10))
         
         self.font = pygame.font.Font('fonts/m5x7.ttf', 50)
+        self.small_font = pygame.font.Font('fonts/m5x7.ttf', 34)
         self.score = 0
         self.zombies = []
-        self.generate_zombie = pygame.USEREVENT + 1
         self.appear_interval = 2000
-        self.remove_interval = 2
         self.escape_count = 0
-        
-        pygame.time.set_timer(self.generate_zombie, self.appear_interval)
-        pygame.time.set_timer(pygame.USEREVENT, 1000)
-        pygame.time.set_timer(self.remove_interval, 1000)
+        self.freeze_until = 0
+        self.double_score_until = 0
+        self.ult_charges = 0
+        self.ult_flash_until = 0
+        self.floating_texts = []
+        self.ult_button_rect = pygame.Rect(20, 136, 260, 36)
+        now = pygame.time.get_ticks()
+        self.last_spawn_time = now
+        self.last_second_time = now
 
     def resetState(self):
-        self.countdown = self.period
+        self.elapsed_time = 0
+        self.lives = MAX_LIVES
+        self.damage_flash_until = 0
+        self.appear_interval = 2000
         self.score = 0
+        self.escape_count = 0
+        self.freeze_until = 0
+        self.double_score_until = 0
+        self.ult_charges = 0
+        self.ult_flash_until = 0
+        self.floating_texts.clear()
+        self.zombies.clear()
+        now = pygame.time.get_ticks()
+        self.last_spawn_time = now
+        self.last_second_time = now
         
     def getScore(self):
         return self.score
@@ -364,59 +418,125 @@ class PlayGame:
         distance = math.sqrt(math.pow(zombie_center[0] - click_x, 2) + math.pow(zombie_center[1] - click_y, 2))
         return distance < 48 
     
+    def addFloatingText(self, text, x, y, color, duration=1200):
+        expire = pygame.time.get_ticks() + duration
+        self.floating_texts.append([text, x, y, color, expire])
+
+    def triggerKillReward(self, x, y, now):
+        roll = random.random()
+        if roll < 0.12:
+            if self.lives < MAX_LIVES:
+                self.lives += 1
+                self.addFloatingText("+1 LIFE!", x, y, GREEN)
+            else:
+                self.score += 2
+                self.addFloatingText("MAX HP! +2", x, y, GREEN)
+        elif roll < 0.27:
+            skill = random.choice(('freeze', 'double', 'ult'))
+            if skill == 'freeze':
+                self.freeze_until = max(self.freeze_until, now) + 5000
+                self.addFloatingText("FREEZE 5s!", x, y, CYAN)
+            elif skill == 'double':
+                self.double_score_until = max(self.double_score_until, now) + 8000
+                self.addFloatingText("2X SCORE 8s!", x, y, YELLOW)
+            else:
+                if self.ult_charges < 3:
+                    self.ult_charges += 1
+                    self.addFloatingText("MEGA SMASH +1!", x, y, ORANGE)
+                else:
+                    self.score += 3
+                    self.addFloatingText("ULT FULL! +3", x, y, ORANGE)
+
+    def useMegaSmash(self, now):
+        if self.ult_charges <= 0:
+            return
+        self.ult_charges -= 1
+        self.ult_flash_until = now + 220
+        points_per_kill = 2 if now < self.double_score_until else 1
+        killed = 0
+        for zombie in self.zombies:
+            if zombie.state in (ZombieState.IDLE, ZombieState.SPAWN, ZombieState.ESCAPE):
+                self.score += points_per_kill
+                zombie.changeState(ZombieState.DEAD)
+                zombie.hit_time = now
+                killed += 1
+        if killed > 0 and not TURN_OFF_SOUND:
+            sound.turnOn('dead')
+        self.addFloatingText(f"MEGA SMASH! x{killed}", SCREEN_WIDTH // 2 - 90, SCREEN_HEIGHT // 2 - 40, ORANGE, 1400)
+
     def checkZombieSmashed(self, position):
         current = pygame.time.get_ticks()
+        points_per_kill = 2 if current < self.double_score_until else 1
         for zombie in self.zombies:
-            if self.checkCollision(position[0], position[1], zombie.x, zombie.y) and zombie.state == ZombieState.IDLE:
-                self.score += 1
+            if self.checkCollision(position[0], position[1], zombie.x, zombie.y) and zombie.state in (ZombieState.IDLE, ZombieState.SPAWN, ZombieState.ESCAPE):
+                self.score += points_per_kill
                 zombie.changeState(ZombieState.DEAD)
                 if not TURN_OFF_SOUND:
                     sound.turnOn('dead')
                 zombie.draw()
                 zombie.hit_time = current
-            if self.checkCollision(position[0], position[1], zombie.x, zombie.y) and zombie.state == ZombieState.SPAWN:
-                self.score += 1
-                zombie.changeState(ZombieState.DEAD)
-                if not TURN_OFF_SOUND:
-                    sound.turnOn('dead')
-                zombie.draw()
-                zombie.hit_time = current
-            if self.checkCollision(position[0], position[1], zombie.x, zombie.y) and zombie.state == ZombieState.ESCAPE:
-                self.score += 1
-                zombie.changeState(ZombieState.DEAD)
-                if not TURN_OFF_SOUND:
-                    sound.turnOn('dead')
-                zombie.draw()
-                zombie.hit_time = current
+                self.triggerKillReward(zombie.x, zombie.y, current)
 
-    def removeZombie(self):
-        for zombie in self.zombies:
-            current = pygame.time.get_ticks()   
-            if zombie.canEscape():
+    def removeZombie(self, frozen=False):
+        current = pygame.time.get_ticks()
+        for zombie in list(self.zombies):
+            if not frozen and zombie.canEscape():
                 if zombie.state == ZombieState.IDLE:
                     zombie.changeState(ZombieState.ESCAPE)
                     zombie.escape_time = current
                     self.escape_count += 1
+                    self.lives -= 1
+                    self.damage_flash_until = current + 200
+                    if not TURN_OFF_SOUND:
+                        sound.turnOn('zombie')
                 zombie.draw()
             if zombie.state == ZombieState.DEAD:
                 self.zombies.remove(zombie)
-            if zombie.state == ZombieState.ESCAPE and current - zombie.escape_time >= 2:
+            elif zombie.state == ZombieState.ESCAPE and current - zombie.escape_time >= 2:
                 self.zombies.remove(zombie)
                 zombie.changeState(ZombieState.NONE)
                 
-    def displayMissed(self):
-        missed_text = self.font.render("Missed: " + str(self.escape_count), True, WHITE)
-        self.screen.blit(missed_text, (20, 10))
+    def displayLives(self):
+        color = RED if self.lives <= 2 else WHITE
+        lives_text = self.font.render(f"Lives: {self.lives}/{MAX_LIVES}", True, color)
+        self.screen.blit(lives_text, (20, 10))
         
     def displayScore(self):
         score_text = self.font.render("Score: " + str(self.getScore()), True, WHITE)
         self.screen.blit(score_text, (20, 50))
             
     def displayTime(self):
-        time_text = self.font.render("Time: " + str(self.countdown), True, WHITE)
+        time_text = self.font.render(f"Time: {self.elapsed_time}s", True, WHITE)
         self.screen.blit(time_text, (20, 90))
+
+    def displaySkills(self, now):
+        ult_color = ORANGE if self.ult_charges > 0 else (180, 180, 180)
+        ult_text = self.small_font.render(f"Mega Smash [E]: {self.ult_charges}/3", True, ult_color)
+        self.screen.blit(ult_text, (20, 138))
+
+        y_offset = 172
+        if now < self.freeze_until:
+            rem = (self.freeze_until - now) / 1000.0
+            freeze_text = self.small_font.render(f"FREEZE: {rem:.1f}s", True, CYAN)
+            self.screen.blit(freeze_text, (20, y_offset))
+            y_offset += 32
+        if now < self.double_score_until:
+            rem = (self.double_score_until - now) / 1000.0
+            double_text = self.small_font.render(f"2X SCORE: {rem:.1f}s", True, YELLOW)
+            self.screen.blit(double_text, (20, y_offset))
+
+    def drawFloatingTexts(self, now):
+        for item in list(self.floating_texts):
+            text, x, y, color, expire = item
+            if now >= expire:
+                self.floating_texts.remove(item)
+                continue
+            item[2] -= 0.7
+            rendered = self.small_font.render(text, True, color)
+            self.screen.blit(rendered, (int(x), int(item[2])))
         
     def run(self):
+        now = pygame.time.get_ticks()
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 pygame.quit()
@@ -428,37 +548,67 @@ class PlayGame:
                     click_position = pygame.mouse.get_pos()
                     if self.pause_icon_rect.collidepoint(click_position):
                         self.state.setState('pause')
+                    elif self.ult_charges > 0 and self.ult_button_rect.collidepoint(click_position):
+                        self.useMegaSmash(now)
                     else:
                         self.checkZombieSmashed(click_position)
                         if not TURN_OFF_SOUND:
                             sound.turnOn('sword')
+                elif event.button == 3:
+                    self.useMegaSmash(now)
                 else:
                     self.cursor_img = image.sword
                     
-            if event.type == self.generate_zombie:
-                if len(self.zombies) < 7:
-                    new_position = self.generateZombie()
-                    self.zombies.append(Zombie(new_position[0], new_position[1], self.screen))
-            if event.type == self.remove_interval:
-                self.removeZombie()
-                
-            if event.type == pygame.USEREVENT:
-                self.countdown -= 1
-                if self.countdown <= 0:
-                    self.zombies.clear()
-                    self.state.setState('game_over')
-            
             if event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE or event.key == pygame.K_p or event.key == pygame.K_SPACE:
                     self.state.setState('pause')
+                elif event.key in (pygame.K_e, pygame.K_q):
+                    self.useMegaSmash(now)
+
+        frozen = now < self.freeze_until
+        # Tang toc do va so luong spawn zombie theo thoi gian
+        self.appear_interval = max(450, 2000 - self.elapsed_time * 25)
+        if not frozen and now - self.last_spawn_time >= self.appear_interval:
+            self.last_spawn_time = now
+            if self.elapsed_time < 20:
+                spawn_count = 1
+            elif self.elapsed_time < 45:
+                spawn_count = random.randint(1, 2)
+            else:
+                spawn_count = random.randint(2, 3)
+
+            max_life = 4 if self.elapsed_time < 30 else 3
+            min_life = 3 if self.elapsed_time < 20 else 2
+            for _ in range(spawn_count):
+                if len(self.zombies) < 7:
+                    new_position = self.generateZombie()
+                    life_time = random.randint(min_life, max_life)
+                    self.zombies.append(Zombie(new_position[0], new_position[1], self.screen, life_time))
+
+        if now - self.last_second_time >= 1000:
+            self.last_second_time = now
+            self.elapsed_time += 1
+            self.removeZombie(frozen=frozen)
+            if self.lives <= 0:
+                self.zombies.clear()
+                self.state.setState('game_over')
         
         self.screen.blit(image.background, (0, 0))
         self.screen.blit(self.pause_icon, (740, 15))
         self.drawZombies()
         
+        if frozen:
+            self.screen.blit(self.freeze_overlay, (0, 0))
+        if now < self.ult_flash_until:
+            self.screen.blit(self.ult_overlay, (0, 0))
+        if now < self.damage_flash_until:
+            self.screen.blit(self.damage_overlay, (0, 0))
+
+        self.displayLives()
         self.displayScore()
-        self.displayMissed()
         self.displayTime()
+        self.displaySkills(now)
+        self.drawFloatingTexts(now)
         
         pygame.mouse.set_visible(False)
         self.cursor_rect.center = pygame.mouse.get_pos()
@@ -578,37 +728,39 @@ class GameOver:
         score_rect = score_text.get_rect(center=(SCREEN_WIDTH // 2, 280))
         self.screen.blit(score_text, score_rect)
         
-        missed_text = self.font.render("Missed: " + str(self.play_game.escape_count), True, WHITE)
-        missed_rect = missed_text.get_rect(center=(SCREEN_WIDTH // 2, 330))
-        self.screen.blit(missed_text, missed_rect)
+        time_text = self.font.render(f"Time: {self.play_game.elapsed_time}s", True, WHITE)
+        time_rect = time_text.get_rect(center=(SCREEN_WIDTH // 2, 330))
+        self.screen.blit(time_text, time_rect)
 ############## MAIN CLASS ###########################################
 
 class Game:
     def __init__(self):
         # Initialize Pygame
         self.clock = pygame.time.Clock()
-        pygame.init()
         
         # Set up the display
-        self.screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+        self.screen = window
         pygame.display.set_caption(GAME_NAME)
 
         self.state = StateManager('intro')
         self.intro = Intro(self.screen, self.state)
-        self.menu = Menu(self.screen, self.state)
         self.play_game = PlayGame(self.screen, self.state)
+        self.menu = Menu(self.screen, self.state, self.play_game)
         self.game_over = GameOver(self.screen, self.state, self.play_game)
         self.pause = PauseGame(self.screen, self.state, self.play_game)
         self.states = {'intro': self.intro, 'menu': self.menu, 'play_game': self.play_game, 'game_over': self.game_over, 'pause': self.pause}
         
-    def run(self):
+    async def run(self):
         while True: #loop every 1/60 seconds
             self.states[self.state.getState()].run()
             pygame.display.update()
             self.clock.tick(FPS)
+            await asyncio.sleep(0)
             
 #####################################################################
 
-if __name__ == "__main__":  
+async def main():
     game = Game()
-    game.run()
+    await game.run()
+
+asyncio.run(main())
