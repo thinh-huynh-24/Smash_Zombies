@@ -51,21 +51,22 @@ class Sound:
         try:
             if not pygame.mixer.get_init():
                 pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=2048)
-            self.background = self._load('sounds/maintrack.wav') # Main game sound
-            if self.background:
-                self.background.set_volume(0.6)
-            self.click = self._load('sounds/typing.wav') # Click sound
-            self.dead = self._load('sounds/dead.mp3') # Smash sound
-            self.sword = self._load('sounds/sword.mp3') # Sword sound
-            self.zombie = self._load('sounds/zombie.mp3') # Zombie sound
+            pygame.mixer.set_num_channels(16)
+            self.background = self._load('sounds/maintrack.wav', 0.22) # Main game sound
+            self.click = self._load('sounds/typing.wav', 0.5) # Click sound
+            self.dead = self._load('sounds/dead.wav', 1.0) # Smash sound
+            self.sword = self._load('sounds/sword.wav', 0.9) # Sword sound
+            self.zombie = self._load('sounds/zombie.wav', 0.8) # Zombie sound
         except Exception:
             self.enabled = False
             self.background = self.click = self.dead = self.sword = self.zombie = None
         # More sound here
 
-    def _load(self, path):
+    def _load(self, path, volume=1.0):
         try:
-            return pygame.mixer.Sound(path)
+            snd = pygame.mixer.Sound(path)
+            snd.set_volume(volume)
+            return snd
         except Exception:
             return None
     
